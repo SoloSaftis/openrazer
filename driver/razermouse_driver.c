@@ -33,6 +33,95 @@ MODULE_DESCRIPTION(DRIVER_DESC);
 MODULE_VERSION(DRIVER_VERSION);
 MODULE_LICENSE(DRIVER_LICENSE);
 
+/*
+ * Virtual devices
+ *
+ * A mouse can be reached through a receiver that carries another product's USB
+ * id, for example when it's paired to a keyboard's receiver. A program that
+ * knows the receiver (see receiver/) presents such a mouse as a uhid device.
+ * It gets the same 90-byte reports as over USB: a feature SET_REPORT followed
+ * by a feature GET_REPORT, report number 0.
+ *
+ * Only devices made for this are taken: on the virtual bus, with Razer's
+ * vendor id, this phys prefix, exactly this report descriptor and a product id
+ * that is listed below for USB. The descriptor has no input reports.
+ *
+ * This follows https://github.com/openrazer/openrazer/pull/3005 by
+ * offalexjackson777-stack, reduced to razermouse and ported to 3.12.5.
+ */
+#define RAZER_VIRTUAL_PHYS_PREFIX "openrazer-virtual/v1/"
+
+static const u8 razer_virtual_rdesc[] = {
+    0x06, 0x00, 0xff,   /* Usage Page (Vendor Defined 0xff00) */
+    0x09, 0x01,         /* Usage (1) */
+    0xa1, 0x01,         /* Collection (Application) */
+    0x15, 0x00,         /*   Logical Minimum (0) */
+    0x26, 0xff, 0x00,   /*   Logical Maximum (255) */
+    0x75, 0x08,         /*   Report Size (8) */
+    0x95, 0x5a,         /*   Report Count (90) */
+    0xb1, 0x02,         /*   Feature (Data, Var, Abs) */
+    0xc0,               /* End Collection */
+};
+
+static bool razer_can_bind(struct hid_device *hdev)
+{
+    const struct hid_device_id *id;
+
+    if (hid_is_usb(hdev))
+        return true;
+
+    if (hdev->bus != BUS_VIRTUAL || hdev->vendor != USB_VENDOR_ID_RAZER ||
+        strncmp(hdev->phys, RAZER_VIRTUAL_PHYS_PREFIX, strlen(RAZER_VIRTUAL_PHYS_PREFIX)) ||
+        hdev->dev_rsize != sizeof(razer_virtual_rdesc) ||
+        memcmp(hdev->dev_rdesc, razer_virtual_rdesc, sizeof(razer_virtual_rdesc)))
+        return false;
+
+    // Its reports have another format and go straight to USB
+    if (hdev->product == USB_DEVICE_ID_RAZER_DEATHADDER_3_5G ||
+        hdev->product == USB_DEVICE_ID_RAZER_DEATHADDER_3_5G_BLACK)
+        return false;
+
+    for (id = hdev->driver->id_table; id->bus; id++) {
+        if (id->bus == BUS_USB && id->vendor == hdev->vendor && id->product == hdev->product)
+            return true;
+    }
+    return false;
+}
+
+/**
+ * Send a report to a virtual device and read its response
+ *
+ * There's no wait in between: the program holds the request until it has the
+ * response. uhid turns a failed request into an error.
+ */
+static int razer_virtual_exchange(struct hid_device *hdev, const struct razer_report *request, struct razer_report *response)
+{
+    u8 *buf;
+    int len;
+
+    buf = kmemdup(request, sizeof(*request), GFP_KERNEL);
+    if (!buf)
+        return -ENOMEM;
+
+    len = hid_hw_raw_request(hdev, 0, buf, sizeof(*request), HID_FEATURE_REPORT, HID_REQ_SET_REPORT);
+    if (len == sizeof(*request)) {
+        memset(buf, 0, sizeof(*request));
+        len = hid_hw_raw_request(hdev, 0, buf, sizeof(*request), HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
+    }
+    if (len == sizeof(*response))
+        memcpy(response, buf, sizeof(*response));
+    kfree(buf);
+
+    if (len < 0)
+        return len;
+    if (len != sizeof(*response) || response->data_size > ARRAY_SIZE(response->arguments)) {
+        // Callers don't all look at the return code
+        memset(response, 0, sizeof(*response));
+        return -EIO;
+    }
+    return 0;
+}
+
 /**
  * Send report to the mouse
  */
@@ -125,9 +214,15 @@ static int razer_send_payload(struct razer_mouse_device *device, struct razer_re
     request->crc = razer_calculate_crc(request);
 
     mutex_lock(&device->lock);
-    err = razer_get_report(device->usb_dev, request, response);
+    if (device->usb_dev)
+        err = razer_get_report(device->usb_dev, request, response);
+    else
+        err = razer_virtual_exchange(device->hdev, request, response);
     mutex_unlock(&device->lock);
     if (err) {
+        // The program behind a virtual device knows why, and logs it
+        if (!device->usb_dev)
+            return err;
         print_erroneous_report(response, "razermouse", "Invalid Report Length");
         return err;
     }
@@ -5831,8 +5926,13 @@ static int search(u8 *array, u8 value, unsigned n)
  */
 static int razer_raw_event(struct hid_device *hdev, struct hid_report *report, u8 *data, int size)
 {
-    struct usb_interface *intf = to_usb_interface(hdev->dev.parent);
+    struct usb_interface *intf;
     struct razer_mouse_device *rdev = hid_get_drvdata(hdev);
+
+    // A virtual device only carries control reports
+    if (!rdev->usb_dev)
+        return 0;
+    intf = to_usb_interface(hdev->dev.parent);
 
     switch (hdev->product) {
     case USB_DEVICE_ID_RAZER_MAMBA_ELITE:
@@ -5960,12 +6060,11 @@ razer_input_mapping(struct hid_device *hdev, struct hid_input *hidinput,
 static int razer_input_configured(struct hid_device *hdev,
                                   struct hid_input *hidinput)
 {
-    struct usb_interface *intf = to_usb_interface(hdev->dev.parent);
     struct razer_mouse_device *dev = hid_get_drvdata(hdev);
 
     dev->input = hidinput->input;
 
-    if (intf->cur_altsetting->desc.bInterfaceProtocol == USB_INTERFACE_PROTOCOL_MOUSE) {
+    if (dev->usb_interface_protocol == USB_INTERFACE_PROTOCOL_MOUSE) {
         switch (hdev->product) {
         case USB_DEVICE_ID_RAZER_BASILISK_V2:
         case USB_DEVICE_ID_RAZER_BASILISK_V3:
@@ -6008,19 +6107,30 @@ static int razer_input_configured(struct hid_device *hdev,
 /**
  * Mouse init function
  */
-static void razer_mouse_init(struct razer_mouse_device *dev, struct usb_interface *intf, struct hid_device *hdev)
+static void razer_mouse_init(struct razer_mouse_device *dev, struct hid_device *hdev)
 {
-    struct usb_device *usb_dev = interface_to_usbdev(intf);
     unsigned int rand_serial = 0;
 
     // Initialise mutex
     mutex_init(&dev->lock);
     // Setup values
-    dev->usb_dev = usb_dev;
-    dev->usb_vid = usb_dev->descriptor.idVendor;
-    dev->usb_pid = usb_dev->descriptor.idProduct;
-    dev->usb_interface_protocol = intf->cur_altsetting->desc.bInterfaceProtocol;
-    dev->usb_interface_subclass = intf->cur_altsetting->desc.bInterfaceSubClass;
+    dev->hdev = hdev;
+    if (hid_is_usb(hdev)) {
+        struct usb_interface *intf = to_usb_interface(hdev->dev.parent);
+        struct usb_device *usb_dev = interface_to_usbdev(intf);
+
+        dev->usb_dev = usb_dev;
+        dev->usb_vid = usb_dev->descriptor.idVendor;
+        dev->usb_pid = usb_dev->descriptor.idProduct;
+        dev->usb_interface_protocol = intf->cur_altsetting->desc.bInterfaceProtocol;
+        dev->usb_interface_subclass = intf->cur_altsetting->desc.bInterfaceSubClass;
+    } else {
+        // A virtual device stands for the control interface
+        dev->usb_vid = hdev->vendor;
+        dev->usb_pid = hdev->product;
+        dev->usb_interface_protocol = USB_INTERFACE_PROTOCOL_MOUSE;
+        dev->usb_interface_subclass = USB_INTERFACE_SUBCLASS_BOOT;
+    }
 
     // Get a "random" integer
     get_random_bytes(&rand_serial, sizeof(unsigned int));
@@ -6054,19 +6164,21 @@ static void razer_mouse_init(struct razer_mouse_device *dev, struct usb_interfac
 static int razer_mouse_probe(struct hid_device *hdev, const struct hid_device_id *id)
 {
     int retval = 0;
-    struct usb_interface *intf = to_usb_interface(hdev->dev.parent);
     struct razer_mouse_device *dev = NULL;
     unsigned char expected_subclass = 0xFF;
+
+    if (!razer_can_bind(hdev))
+        return -ENODEV;
 
     dev = kzalloc(sizeof(struct razer_mouse_device), GFP_KERNEL);
 
     if(dev == NULL) {
-        dev_err(&intf->dev, "out of memory\n");
+        hid_err(hdev, "out of memory\n");
         return -ENOMEM;
     }
 
     // Init data
-    razer_mouse_init(dev, intf, hdev);
+    razer_mouse_init(dev, hdev);
 
     switch(dev->usb_pid) {
     case USB_DEVICE_ID_RAZER_DEATHADDER_V2:
@@ -7185,12 +7297,10 @@ exit_free:
 static void razer_mouse_disconnect(struct hid_device *hdev)
 {
     struct razer_mouse_device *dev;
-    struct usb_interface *intf = to_usb_interface(hdev->dev.parent);
-    struct usb_device *usb_dev = interface_to_usbdev(intf);
 
     dev = hid_get_drvdata(hdev);
 
-    if(intf->cur_altsetting->desc.bInterfaceProtocol == USB_INTERFACE_PROTOCOL_MOUSE) {
+    if(dev->usb_interface_protocol == USB_INTERFACE_PROTOCOL_MOUSE) {
         device_remove_file(&hdev->dev, &dev_attr_version);
         device_remove_file(&hdev->dev, &dev_attr_test);
         device_remove_file(&hdev->dev, &dev_attr_firmware_version);
@@ -7198,7 +7308,7 @@ static void razer_mouse_disconnect(struct hid_device *hdev)
         device_remove_file(&hdev->dev, &dev_attr_device_serial);
         device_remove_file(&hdev->dev, &dev_attr_device_mode);
 
-        switch(usb_dev->descriptor.idProduct) {
+        switch(dev->usb_pid) {
         case USB_DEVICE_ID_RAZER_ABYSSUS_ELITE_DVA_EDITION:
         case USB_DEVICE_ID_RAZER_ABYSSUS_ESSENTIAL:
             device_remove_file(&hdev->dev, &dev_attr_poll_rate);
@@ -8270,7 +8380,7 @@ static void razer_mouse_disconnect(struct hid_device *hdev)
     hrtimer_cancel(&dev->repeat_timer);
 
     kfree(dev);
-    dev_info(&intf->dev, "Razer Device disconnected\n");
+    hid_info(hdev, "Razer Device disconnected\n");
 }
 
 /**
@@ -8390,6 +8500,8 @@ static const struct hid_device_id razer_devices[] = {
     { HID_USB_DEVICE(USB_VENDOR_ID_RAZER,USB_DEVICE_ID_RAZER_PRO_CLICK_V2_VERTICAL_EDITION_WIRED) },
     { HID_USB_DEVICE(USB_VENDOR_ID_RAZER,USB_DEVICE_ID_RAZER_PRO_CLICK_V2_WIRED) },
     { HID_USB_DEVICE(USB_VENDOR_ID_RAZER,USB_DEVICE_ID_RAZER_PRO_CLICK_V2_WIRELESS) },
+    // Virtual devices, limited to the products above by razer_can_bind()
+    { HID_DEVICE(BUS_VIRTUAL,HID_GROUP_ANY,USB_VENDOR_ID_RAZER,HID_ANY_ID) },
     { 0 }
 };
 
