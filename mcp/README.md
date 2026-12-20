@@ -7,12 +7,18 @@ are left out.
 
 ## Set up
 
-With Claude Code, from a checkout:
+On Arch Linux, the [daemon package](../packaging/arch-daemon/PKGBUILD) of this
+fork installs it as `openrazer-mcp`. In [this fork of Polychromatic](https://github.com/SoloSaftis/polychromatic),
+choose **AI Assistant (MCP)** in the sidebar and press **Connect**. That page also
+has the settings for programs other than Claude Code.
+
+Without Polychromatic:
+
+    claude mcp add -s user openrazer -- /usr/bin/openrazer-mcp
+
+Or from a checkout, without installing anything:
 
     claude mcp add -s user openrazer -- python3 "$PWD/mcp/openrazer_mcp.py"
-
-Other programs need the command `python3` with the full path of
-`openrazer_mcp.py`.
 
 ## Tools
 
