@@ -27,10 +27,10 @@ newer than this one replaces it, and the mouse disappears from OpenRazer again.
     openrazer-pair pair 009C       # pair a mouse; switch it on first
     openrazer-pair unpair 009C
 
-The id is the second half of the mouse's USB id. The commands come from captures
-of Razer's software with another receiver and have only been tested with a
-simulated receiver so far. Keep the mouse's own receiver at hand. The keyboard
-itself can't be unpaired this way.
+The id is the second half of the mouse's USB id. Tested with the one setup
+above: unpairing and pairing it again took about 3 seconds. Keep the mouse's own
+receiver at hand in case it fails. The keyboard itself can't be unpaired this
+way.
 
 ## Good to know
 
