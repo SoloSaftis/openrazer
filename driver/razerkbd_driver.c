@@ -424,12 +424,23 @@ static int razer_send_payload_no_response(struct razer_kbd_device *device, struc
  */
 static int razer_send_payload(struct razer_kbd_device *device, struct razer_report *request, struct razer_report *response)
 {
+    int tries = 1;
     int err;
+
+    // A mouse can be paired to this receiver too. Its answer may arrive in
+    // place of ours; the transaction id tells them apart.
+    if (device->usb_pid == USB_DEVICE_ID_RAZER_DEATHSTALKER_V2_PRO_TKL_WIRELESS)
+        tries = 10;
 
     request->crc = razer_calculate_crc(request);
 
     mutex_lock(&device->lock);
-    err = razer_get_report(device->usb_dev, request, response);
+    do {
+        err = razer_get_report(device->usb_dev, request, response);
+    } while (!err && --tries &&
+             (response->transaction_id.id != request->transaction_id.id ||
+              response->command_class != request->command_class ||
+              response->command_id.id != request->command_id.id));
     mutex_unlock(&device->lock);
     if (err) {
         print_erroneous_report(response, "razerkbd", "Invalid Report Length");
