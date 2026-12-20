@@ -1,0 +1,20 @@
+# The driver package of Arch Linux with this branch's changes. It replaces the
+# official openrazer-driver-dkms and works with the official daemon.
+# Build from a checkout: cd packaging/arch && makepkg -si
+pkgname=openrazer-driver-dkms
+pkgver=3.12.5
+pkgrel=1.2
+pkgdesc='OpenRazer kernel modules sources, with support for a mouse on a keyboard receiver'
+arch=(any)
+url=https://openrazer.github.io
+license=(GPL-2.0-or-later)
+depends=(dkms python systemd)
+
+package() {
+  cd "$startdir/../.."
+  make DESTDIR="$pkgdir" setup_dkms udev_install
+  sed -i 's/plugdev/openrazer/g' "$pkgdir"/usr/lib/udev/rules.d/99-razer.rules "$pkgdir"/usr/lib/udev/razer_mount
+  echo 'g openrazer -' | install -Dm644 /dev/stdin "$pkgdir"/usr/lib/sysusers.d/openrazer.conf
+  install -Dm755 receiver/openrazer_receiver.py "$pkgdir"/usr/lib/openrazer/openrazer_receiver.py
+  install -Dm644 receiver/openrazer-receiver.service "$pkgdir"/usr/lib/systemd/system/openrazer-receiver.service
+}
