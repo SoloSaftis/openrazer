@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import types
 import unittest
 from unittest import mock
 
@@ -61,7 +62,9 @@ class ToolTest(unittest.TestCase):
                                brightness=75.0, game_mode_led=False)
         self.mouse = Device("Razer Mouse", "mouse", 0x009C, ["dpi", "poll_rate"], dpi=(1600, 1600), max_dpi=14000, poll_rate=1000)
         self.all = [self.keyboard, self.mouse]
-        for p in (mock.patch.object(m, "get_devices", lambda: self.all), mock.patch.object(m, "PAIR_WAIT", 0.1), mock.patch.object(m, "UNPAIR_WAIT", 0.1), mock.patch.object(m.time, "sleep")):
+        self.service = types.SimpleNamespace(devices=self.all, daemon_version="3", turn_off_on_screensaver=False, sync_effects=False)
+        m.key_colours.clear()
+        for p in (mock.patch.object(m, "manager", lambda: self.service), mock.patch.object(m, "PAIR_WAIT", 0.1), mock.patch.object(m, "UNPAIR_WAIT", 0.1), mock.patch.object(m.time, "sleep")):
             p.start()
             self.addCleanup(p.stop)
 
@@ -120,7 +123,82 @@ class ToolTest(unittest.TestCase):
                 self.assertEqual(self.keyboard.fx.last, sent)
         self.assert_refused("takes 1", "set_effect", effect="static")
         self.assert_refused("look like", "set_effect", effect="static", colours=["green"])
-        self.assert_refused("has the effect", "set_effect", effect="reactive", colours=["#010203"])
+        self.assert_refused("has effect", "set_effect", effect="reactive", colours=["#010203"])
+
+    def test_dpi_stages(self):
+        self.mouse._caps.append("dpi_stages")
+        self.mouse.dpi_stages = (1, [])
+        self.run_tool("set_dpi_stages", stages=[400, 1600], active=2)
+        self.assertEqual(self.mouse.dpi_stages, (2, [(400, 400), (1600, 1600)]))
+        for args in ({"stages": []}, {"stages": [400] * 6}, {"stages": [99999]}, {"stages": ["400"]}, {"stages": [True]}, {"stages": [400], "active": 2}):
+            with self.subTest(args):
+                self.assertTrue(self.run_tool("set_dpi_stages", **args)[0])
+
+    def test_zones(self):
+        logo = Fx()
+        self.keyboard.fx.__dict__["misc"] = types.SimpleNamespace(logo=logo)
+        self.keyboard._caps += ["lighting_logo", "lighting_logo_static", "lighting_logo_brightness"]
+        self.run_tool("set_effect", effect="static", colours=["#010203"], zone="logo")
+        self.assertEqual(logo.last, ("static", (1, 2, 3)))
+        self.run_tool("set_brightness", percent=20, zone="logo")
+        self.assertEqual((logo.brightness, self.keyboard.brightness), (20.0, 75.0))
+        self.assert_refused("has effect", "set_effect", effect="static", colours=["#010203"], zone="left")
+
+    def test_key_colours(self):
+        matrix = {}
+        self.keyboard._caps.append("lighting_led_matrix")
+        self.keyboard.fx.__dict__["advanced"] = types.SimpleNamespace(rows=6, cols=17, matrix=matrix, draw=lambda: None)
+        lit = lambda: {k: v for k, v in matrix.items() if any(v)}
+        with mock.patch.object(m, "key_position", lambda _d, name: {"W": (2, 2), "FAR": (5, 17)}[name]):
+            self.run_tool("set_key_colours", keys={"W": "#FF0000"})
+            self.assertEqual(lit(), {(2, 2): (255, 0, 0)})
+            self.run_tool("set_key_colours", cells=[{"row": 0, "column": 16, "colour": "#0000FF"}], keep=True)
+            self.assertEqual(lit(), {(2, 2): (255, 0, 0), (0, 16): (0, 0, 255)})
+            self.assertEqual(self.run_tool("set_key_colours", others="#000001", keys={"W": "#FF0000"})[1]["lit"], 102)
+            before = dict(matrix)
+            self.assert_refused("isn't on", "set_key_colours", keys={"FAR": "#FF0000"})
+            for cells in ([{"row": 6, "column": 0, "colour": "#FF0000"}], [{"row": -1, "column": 0, "colour": "#FF0000"}], [{"row": 0}], [[0, 0]],
+                          [{"row": 0, "column": True, "colour": "#FF0000"}], [{"row": 0, "column": 0, "colour": 5}]):
+                with self.subTest(cells):
+                    self.assertTrue(self.run_tool("set_key_colours", cells=cells)[0])
+            self.assertEqual(matrix, before)
+
+    def test_running_a_command_needs_the_users_word(self):
+        fake = mock.MagicMock()
+        fake.get_macros.return_value = {}
+        self.keyboard.macro = fake
+        self.keyboard._caps.append("macro_logic")
+        with mock.patch.dict(sys.modules, {"openrazer_daemon": types.SimpleNamespace(keyboard=types.SimpleNamespace(KEY_MAPPING={"F5": (0, 0), "A": (1, 1)}))}):
+            for args in ({"command": "ls"}, {"command": "ls", "user_confirmed": False}, {"url": "file:///etc"}, {"url": "-x"}, {"press": []}, {"press": ["A+NO"]},
+                         {}, {"url": "https://a.b", "press": ["A"]}):
+                with self.subTest(args):
+                    self.assertTrue(self.run_tool("add_macro", key="F5", **args)[0])
+            self.assertTrue(self.run_tool("add_macro", key="NO", press=["A"])[0])
+            fake.add_macro.assert_not_called()
+            self.assertIsNone(self.run_tool("add_macro", key="f5", command="ls", user_confirmed=True)[0])
+            fake.create_script_macro_item.assert_called_once_with("ls")
+
+    def test_call_function(self):
+        self.mouse._dbus = mock.MagicMock()
+        self.mouse._dbus.Introspect.return_value = """<node><interface name="org.other"><method name="hidden"/></interface>
+            <interface name="razer.device.misc"><method name="getSerial"/><method name="setHyperPollingUnpair"/>
+            <method name="setMode"><arg direction="in" type="y"/><arg direction="in" type="y"/><arg direction="out" type="b"/></method></interface></node>"""
+        listed = self.run_tool("functions", device="mouse")[1]["functions"]
+        self.assertEqual(listed, {"razer.device.misc": {"setMode": {"takes": "yy", "returns": "b"}}})
+        for name in ("getSerial", "setHyperPollingUnpair", "addMacro", "hidden", "nothing"):
+            self.assertTrue(self.run_tool("call_function", device="mouse", function=name)[0])
+        self.mouse._dbus.get_dbus_method.assert_not_called()
+        self.assertIsNone(self.run_tool("call_function", device="mouse", function="setMode", arguments=[3, 0])[0])
+        self.mouse._dbus.get_dbus_method.assert_called_once_with("setMode", "razer.device.misc")
+        self.mouse._dbus.get_dbus_method.return_value.assert_called_once_with(3, 0, signature="yy")
+
+    def test_service(self):
+        self.run_tool("set_service_options", sync_effects=True)
+        self.assertEqual((self.service.sync_effects, self.service.turn_off_on_screensaver), (True, False))
+        self.assert_refused("at least one", "set_service_options")
+        with mock.patch.object(m.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)) as run:
+            self.assertEqual(len(self.run_tool("restart_service")[1]["devices"]), 2)
+        self.assertEqual(run.call_args[0][0], ["systemctl", "--user", "restart", "openrazer-daemon.service"])
 
     def test_unpair_needs_the_users_word(self):
         self.assert_refused("missing", "unpair_mouse", id="009C")
@@ -151,7 +229,7 @@ class ToolTest(unittest.TestCase):
             self.assert_refused("Couldn't confirm", "unpair_mouse", id="009C", user_confirmed=True)
 
     def test_unexpected_error_is_not_fatal(self):
-        with mock.patch.object(m, "get_devices", side_effect=RuntimeError("/private/path")), mock.patch("sys.stderr"):
+        with mock.patch.object(m, "manager", side_effect=RuntimeError("/private/path")), mock.patch("sys.stderr"):
             error, _ = self.run_tool("devices")
         self.assertIn("RuntimeError", error)
         self.assertNotIn("/private/path", error)
@@ -173,9 +251,10 @@ class ProtocolTest(unittest.TestCase):
         self.assertTrue(r[6]["result"]["isError"])
         self.assertEqual(r[8]["result"]["protocolVersion"], m.PROTOCOLS[0])
         tools = {t["name"]: t for t in r[4]["result"]["tools"]}
-        self.assertEqual(len(tools), 9)
-        self.assertEqual([n for n, t in tools.items() if t["annotations"]["destructiveHint"]], ["unpair_mouse"])
-        self.assertEqual([n for n, t in tools.items() if t["annotations"]["readOnlyHint"]], ["devices"])
+        self.assertEqual(len(tools), 20)
+        self.assertEqual([n for n, t in tools.items() if t["annotations"]["destructiveHint"]],
+                         ["add_macro", "delete_macro", "restart_service", "call_function", "unpair_mouse"])
+        self.assertEqual([n for n, t in tools.items() if t["annotations"]["readOnlyHint"]], ["devices", "macros", "functions"])
 
 
 if __name__ == "__main__":

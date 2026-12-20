@@ -19,16 +19,30 @@ Other programs need the command `python3` with the full path of
 | Tool | What it does |
 |---|---|
 | `devices` | Lists the devices with battery, DPI, poll rate, lighting and paired mice |
-| `set_dpi`, `set_poll_rate`, `set_sleep_time` | Mouse settings |
-| `set_brightness`, `set_effect`, `set_game_mode` | Keyboard settings and lighting |
+| `set_dpi`, `set_dpi_stages`, `set_poll_rate`, `set_scroll_wheel` | Mouse settings |
+| `set_sleep_time`, `set_low_battery_warning` | Battery settings |
+| `set_brightness`, `set_effect`, `set_key_colours` | Lighting, for all of a device, one light or single keys |
+| `set_game_mode` | Blocks the Windows key |
+| `macros`, `add_macro`, `delete_macro` | Let a key press keys, open an address or run a command |
 | `pair_mouse`, `unpair_mouse` | The mouse on a receiver |
+| `set_service_options`, `restart_service` | The OpenRazer service itself |
+| `functions`, `call_function` | Any other function OpenRazer has for a device |
 
 A tool works only if the device has that setting. Pairing also needs the driver
 and daemon of this fork, see [the receiver's page](../receiver/README.md).
 
-An unpaired mouse stops working until it is paired again. `unpair_mouse` refuses
-unless the assistant states that you agreed, but it can't check that. Keep your
-program's own question before a tool runs switched on for it.
+## Before you allow everything
+
+- An unpaired mouse stops working until it is paired again.
+- A macro with a command runs it with all your rights each time you press the key.
+- `call_function` passes values on without checking whether they make sense.
+
+`unpair_mouse` and macros with a command refuse unless the assistant states that
+you agreed, but they can't check that. Keep your program's own question switched
+on for `unpair_mouse`, `add_macro` and `call_function`.
+
+Macros last until the service stops. Saved effects of Polychromatic aren't
+covered.
 
 ## Tests
 

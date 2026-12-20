@@ -9,27 +9,40 @@ OpenRazer's Python library and talks to the running openrazer-daemon.
 import contextlib
 import json
 import re
+import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 KNOWN_MICE = {"0x009C": "Razer DeathAdder V2 X HyperSpeed"}
 PAIR_WAIT = 20  # seconds
 UNPAIR_WAIT = 5
-EFFECTS = ("off", "spectrum", "wave", "static", "reactive", "breath", "ripple", "starlight")
+EFFECTS = ("off", "on", "spectrum", "wave", "wheel", "static", "blinking", "pulsate", "reactive", "breath", "ripple", "starlight")
+ZONES = ("logo", "scroll_wheel", "left", "right", "charging", "fast_charging", "fully_charged", "backlight")
+# Functions call_function leaves alone, and why
+KEPT_OUT = {"getSerial": "Serial numbers stay private.",
+            "addMacro": "Use add_macro.",
+            "setHyperPollingPair": "Use pair_mouse.",
+            "setHyperPollingUnpair": "Use unpair_mouse."}
+key_colours = {}  # by device name: the colours set with set_key_colours
 
 
 class ToolError(Exception):
     """A problem to tell the assistant about."""
 
 
-def get_devices():
+def manager():
     from openrazer.client import DaemonNotFound, DeviceManager
     try:
-        return DeviceManager().devices
+        return DeviceManager()
     except DaemonNotFound as e:
         raise ToolError("The OpenRazer daemon isn't running.") from e
+
+
+def get_devices():
+    return manager().devices
 
 
 def can(dev, *capabilities):
@@ -73,6 +86,17 @@ def describe_paired(ids):
     return [{"id": i, "name": KNOWN_MICE.get(i, "unknown")} for i in ids]
 
 
+def zone_capability(zone):
+    return "lighting_" + ("scroll" if zone == "scroll_wheel" else zone)
+
+
+def zones(dev):
+    return [z for z in ZONES if can(dev, zone_capability(z))]
+
+
+SCROLL = ("scroll_mode", "scroll_acceleration", "scroll_smart_reel")
+
+
 def describe(dev):
     info = {"name": dev.name, "type": dev.type}
 
@@ -93,13 +117,24 @@ def describe(dev):
     add("sleep_after_seconds", can(dev, "get_idle_time"), dev.get_idle_time if can(dev, "get_idle_time") else None)
     add("brightness_percent", can(dev, "brightness"), lambda: round(dev.brightness))
     add("effect", can(dev, "lighting_none"), lambda: str(dev.fx.effect))
+    add("zones", zones(dev), lambda: zones(dev))
+    add("key_grid", can(dev, "lighting_led_matrix"), lambda: {"rows": dev.fx.advanced.rows, "columns": dev.fx.advanced.cols})
+    add("low_battery_warning_percent", can(dev, "get_low_battery_threshold"), lambda: dev.get_low_battery_threshold())
+    for key in SCROLL:
+        add(key, can(dev, key), lambda key=key: int(getattr(dev, key)))
     add("game_mode", can(dev, "game_mode_led"), lambda: bool(dev.game_mode_led))
     add("paired_to_its_receiver", can_pair(dev), lambda: describe_paired(paired(dev)))
     return info
 
 
 def devices(_args):
-    return {"devices": [describe(d) for d in get_devices()]}
+    service = manager()
+    return {"devices": [describe(d) for d in service.devices], "service": describe_service(service)}
+
+
+def describe_service(service):
+    return {"version": str(service.daemon_version), "lights_off_with_screensaver": bool(service.turn_off_on_screensaver),
+            "sync_effects": bool(service.sync_effects)}
 
 
 def set_dpi(args):
@@ -113,6 +148,33 @@ def set_dpi(args):
         y = 0
     dev.dpi = (x, y)
     return {"device": dev.name, "dpi": list(dev.dpi)}
+
+
+def set_dpi_stages(args):
+    dev = find(args, lambda d: can(d, "dpi_stages"), "DPI stages")
+    stages, active = args["stages"], args.get("active", 1)
+    if not 1 <= len(stages) <= 5 or not all(100 <= s <= dev.max_dpi for s in stages):
+        raise ToolError(f"Give 1 to 5 stages, each from 100 to {dev.max_dpi}.")
+    if active > len(stages):
+        raise ToolError("The active stage must be one of the stages.")
+    dev.dpi_stages = (active, [(s, s) for s in stages])
+    return {"device": dev.name, "active": dev.dpi_stages[0], "stages": [list(s) for s in dev.dpi_stages[1]]}
+
+
+def set_scroll_wheel(args):
+    wanted = {k: args[k] for k in SCROLL if k in args}
+    if not wanted:
+        raise ToolError("Give at least one setting.")
+    dev = find(args, lambda d: can(d, *wanted), "these scroll wheel settings")
+    for key, value in wanted.items():
+        setattr(dev, key, int(value == "free_spin") if key == "scroll_mode" else value)
+    return {"device": dev.name, **{k: int(getattr(dev, k)) for k in wanted}}
+
+
+def set_low_battery_warning(args):
+    dev = find(args, lambda d: can(d, "set_low_battery_threshold", "get_low_battery_threshold"), "a low battery warning")
+    dev.set_low_battery_threshold(args["percent"])
+    return {"device": dev.name, "low_battery_warning_percent": dev.get_low_battery_threshold()}
 
 
 def set_poll_rate(args):
@@ -131,9 +193,12 @@ def set_sleep_time(args):
 
 
 def set_brightness(args):
-    dev = find(args, lambda d: can(d, "brightness"), "a brightness setting")
-    dev.brightness = float(args["percent"])
-    return {"device": dev.name, "brightness_percent": round(dev.brightness)}
+    zone = args.get("zone")
+    needed = zone_capability(zone) + "_brightness" if zone else "brightness"
+    dev = find(args, lambda d: can(d, needed), f"a brightness setting{' for ' + zone if zone else ''}")
+    part = getattr(dev.fx.misc, zone) if zone else dev
+    part.brightness = float(args["percent"])
+    return {"device": dev.name, "brightness_percent": round(part.brightness)}
 
 
 def set_game_mode(args):
@@ -142,27 +207,204 @@ def set_game_mode(args):
     return {"device": dev.name, "game_mode": bool(dev.game_mode_led)}
 
 
+def colour(text):
+    if not isinstance(text, str) or not re.fullmatch(r"#?[0-9a-fA-F]{6}", text):
+        raise ToolError("A colour must look like #00FF00.")
+    return tuple(bytes.fromhex(text.lstrip("#")))
+
+
 def set_effect(args):
-    effect, colours = args["effect"], []
-    for text in args.get("colours", []):
-        if not re.fullmatch(r"#?[0-9a-fA-F]{6}", text):
-            raise ToolError("A colour must look like #00FF00.")
-        colours.append(tuple(bytes.fromhex(text.lstrip("#"))))
-    counts = {"static": (1,), "reactive": (1,), "ripple": (0, 1), "breath": (0, 1, 2), "starlight": (0, 1, 2)}.get(effect, (0,))
+    effect, zone, colours = args["effect"], args.get("zone"), [colour(c) for c in args.get("colours", [])]
+    counts = {"static": (1,), "blinking": (1,), "pulsate": (1,), "reactive": (1,), "ripple": (0, 1),
+              "breath": (0, 1, 2) if zone else (0, 1, 2, 3), "starlight": (0, 1, 2)}.get(effect, (0,))
     if len(colours) not in counts:
         raise ToolError(f"The effect {effect} takes {' or '.join(map(str, counts))} colours.")
-    kind = {"off": "none", "breath": "breath_" + ("random", "single", "dual")[len(colours)],
-            "starlight": "starlight_" + ("random", "single", "dual")[len(colours)],
+    kind = {"off": "none", "breath": "breath_" + ("random", "single", "dual", "triple")[len(colours)],
+            "starlight": "starlight_" + ("random", "single", "dual", "")[len(colours)],
             "ripple": "ripple" if colours else "ripple_random"}.get(effect, effect)
-    dev = find(args, lambda d: can(d, "lighting_" + kind), f"the effect {effect} with {len(colours)} colours")
+    needed = f"{zone_capability(zone)}_{kind}" if zone else "lighting_" + kind
+
+    def test(d):
+        return can(d, needed) and hasattr(getattr(d.fx.misc, zone) if zone else d.fx, kind)
+
+    dev = find(args, test, f"effect {effect} with {len(colours)} colours{' for ' + zone if zone else ''}")
+    fx = getattr(dev.fx.misc, zone) if zone else dev.fx
     values = [v for c in colours for v in c]
-    if effect == "wave":
+    if effect in ("wave", "wheel"):
         values.append({"right": 1, "left": 2}[args.get("direction", "right")])
     elif effect in ("reactive", "starlight"):
         values.append({"fast": 1, "normal": 2, "slow": 3}[args.get("speed", "normal")])
-    if getattr(dev.fx, kind)(*values) is False:
+    if getattr(fx, kind)(*values) is False:
         raise ToolError(f"{dev.name} refused the effect.")
-    return {"device": dev.name, "effect": str(dev.fx.effect)}
+    return {"device": dev.name, "effect": str(fx.effect)}
+
+
+def key_position(dev, name):
+    """Row and column of a key, as OpenRazer's own map has it."""
+    from openrazer_daemon import keyboard
+    name = name.upper()
+    if name not in keyboard.KEY_MAPPING:
+        raise ToolError(f"No key is called {name}. Some names: ESC, F1, 1, Q, SPACE, RETURN, LEFTSHIFT, UPARROW. Or use cells.")
+    row, column = keyboard.KEY_MAPPING[name]
+    if dev.fx.advanced.cols == 17:
+        column -= 1  # the map has a column of macro keys first, which a keyboard of this size lacks
+    return row, column
+
+
+def set_key_colours(args):
+    dev = find(args, lambda d: can(d, "lighting_led_matrix") and d.fx.advanced, "lights that can be set one by one")
+    rows, columns = dev.fx.advanced.rows, dev.fx.advanced.cols
+    new = {key_position(dev, name): colour(c) for name, c in args.get("keys", {}).items()}
+    for cell in args.get("cells", []):
+        if not isinstance(cell, dict) or set(cell) != {"row", "column", "colour"} or type(cell["row"]) is not int or type(cell["column"]) is not int:
+            raise ToolError("A cell needs row, column and colour.")
+        new[cell["row"], cell["column"]] = colour(cell["colour"])
+    for row, column in new:
+        if not (0 <= row < rows and 0 <= column < columns):
+            raise ToolError(f"Row {row}, column {column} isn't on {dev.name}. It has rows 0 to {rows - 1} and columns 0 to {columns - 1}.")
+    every = {}
+    if args.get("keep", False) and "others" not in args:
+        every = dict(key_colours.get(dev.name, {}))
+    elif "others" in args:
+        every = dict.fromkeys(((r, c) for r in range(rows) for c in range(columns)), colour(args["others"]))
+    every.update(new)
+    for row in range(rows):
+        for column in range(columns):
+            dev.fx.advanced.matrix[row, column] = every.get((row, column), (0, 0, 0))
+    dev.fx.advanced.draw()
+    key_colours[dev.name] = every
+    return {"device": dev.name, "lit": sum(any(c) for c in every.values())}
+
+
+def macro_device(args):
+    return find(args, lambda d: can(d, "macro_logic") and d.macro, "macros")
+
+
+def describe_macros(dev):
+    return {"device": dev.name, "macros": {key: [str(step) for step in steps] for key, steps in dev.macro.get_macros().items()}}
+
+
+def macros(args):
+    return describe_macros(macro_device(args))
+
+
+def add_macro(args):
+    from openrazer_daemon import keyboard
+    dev, key = macro_device(args), args["key"].upper()
+    if key not in keyboard.KEY_MAPPING:
+        raise ToolError(f"No key is called {key}.")
+    if sum(k in args for k in ("press", "url", "command")) != 1:
+        raise ToolError("Give one of press, url and command.")
+    if "press" in args:
+        steps = []
+        for combination in args["press"]:
+            names = [n.upper() for n in combination.split("+")]
+            for name in names:
+                if name not in keyboard.KEY_MAPPING:
+                    raise ToolError(f"No key is called {name}.")
+            steps += [dev.macro.create_keypress_down_macro_item(n) for n in names]
+            steps += [dev.macro.create_keypress_up_macro_item(n) for n in reversed(names)]
+        if not steps:
+            raise ToolError("press is empty.")
+    elif "url" in args:
+        if not re.match(r"https?://[^\s]+$", args["url"]):
+            raise ToolError("The address must start with http:// or https://.")
+        steps = [dev.macro.create_url_macro_item(args["url"])]
+    else:
+        if not args.get("user_confirmed", False):
+            raise ToolError("Show the user the exact command first: the key will run it with all of the user's rights.")
+        steps = [dev.macro.create_script_macro_item(args["command"])]
+    dev.macro.add_macro(key, steps)
+    return describe_macros(dev)
+
+
+def delete_macro(args):
+    dev, key = macro_device(args), args["key"].upper()
+    if key not in dev.macro.get_macros():
+        raise ToolError(f"{key} has no macro.")
+    dev.macro.del_macro(key)
+    return describe_macros(dev)
+
+
+def set_service_options(args):
+    service = manager()
+    if not args:
+        raise ToolError("Give at least one option.")
+    if "lights_off_with_screensaver" in args:
+        service.turn_off_on_screensaver = args["lights_off_with_screensaver"]
+    if "sync_effects" in args:
+        service.sync_effects = args["sync_effects"]
+    return describe_service(service)
+
+
+def restart_service(_args):
+    done = subprocess.run(["systemctl", "--user", "restart", "openrazer-daemon.service"], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=60, check=False)
+    if done.returncode:
+        raise ToolError("systemd couldn't restart openrazer-daemon.")
+    end = time.monotonic() + 15
+    while True:
+        with contextlib.suppress(Exception):
+            names = [d.name for d in get_devices()]
+            if names:
+                return {"devices": names}
+        if time.monotonic() >= end:
+            return {"devices": [], "note": "It restarted, but shows no devices yet."}
+        time.sleep(0.5)
+
+
+def device_functions(dev):
+    """What the daemon offers for a device: {interface: {function: (types in, types out)}}"""
+    found = {}
+    for interface in ET.fromstring(str(dev._dbus.Introspect(dbus_interface="org.freedesktop.DBus.Introspectable"))).iter("interface"):
+        if interface.get("name").startswith("razer."):
+            found[interface.get("name")] = {
+                f.get("name"): tuple("".join(a.get("type") for a in f.iter("arg") if a.get("direction", "in") == way) for way in ("in", "out"))
+                for f in interface.iter("method")}
+    return found
+
+
+def plain(value):
+    """A D-Bus value as ordinary data."""
+    if type(value).__name__ in ("Boolean", "bool"):
+        return bool(value)
+    if isinstance(value, dict):
+        return {str(plain(k)): plain(v) for k, v in value.items()}
+    if isinstance(value, (bytes, bytearray)):
+        return list(value)
+    if isinstance(value, (list, tuple)):
+        return [plain(v) for v in value]
+    for kind in (int, float, str):
+        if isinstance(value, kind):
+            return kind(value)
+    return None if value is None else str(value)
+
+
+def one_device(args):
+    return find(args, lambda d: True, "functions")
+
+
+def functions(args):
+    dev = one_device(args)
+    return {"device": dev.name, "functions": {
+        interface: {name: {"takes": takes, "returns": returns} for name, (takes, returns) in every.items() if name not in KEPT_OUT}
+        for interface, every in device_functions(dev).items()}}
+
+
+def call_function(args):
+    dev, name = one_device(args), args["function"]
+    if name in KEPT_OUT:
+        raise ToolError(KEPT_OUT[name])
+    for interface, every in device_functions(dev).items():
+        if name in every:
+            break
+    else:
+        raise ToolError(f"{dev.name} has no function {name}. Use the functions tool to list them.")
+    try:
+        result = dev._dbus.get_dbus_method(name, interface)(*args.get("arguments", []), signature=every[name][0])
+    except (TypeError, ValueError, OverflowError) as e:
+        raise ToolError(f"{name} takes {every[name][0] or 'no arguments'} in D-Bus types.") from e
+    return {"device": dev.name, "function": name, "result": plain(result)}
 
 
 def receiver(args):
@@ -214,16 +456,18 @@ def unpair_mouse(args):
 
 
 DEVICE = {"type": "string", "description": "Part of the device's name. Only needed if more than one device has this setting."}
+ZONE = {"type": "string", "enum": list(ZONES), "description": "Only for a light of its own, see zones in devices."}
+KEY = {"type": "string", "description": "A key, such as F5, M1, RETURN or UPARROW."}
 ID = {"type": "string", "description": "The mouse's USB product id, four hexadecimal digits, such as 009C."}
 
 
-def tool(function, description, properties=None, required=(), read_only=False, destructive=False, device=True):
+def tool(function, description, properties=None, required=(), read_only=False, destructive=False, device=True, open_world=False):
     properties = dict(properties or {}, **({"device": DEVICE} if device else {}))
     return function, {
         "name": function.__name__,
         "description": description,
         "inputSchema": {"type": "object", "properties": properties, "required": list(required), "additionalProperties": False},
-        "annotations": {"readOnlyHint": read_only, "destructiveHint": destructive, "idempotentHint": True, "openWorldHint": False},
+        "annotations": {"readOnlyHint": read_only, "destructiveHint": destructive, "idempotentHint": True, "openWorldHint": open_world},
     }
 
 
@@ -233,17 +477,47 @@ TOOLS = {spec["name"]: (function, spec) for function, spec in (
     tool(set_dpi, "Set a mouse's sensitivity.",
          {"dpi": {"type": "integer", "minimum": 100, "maximum": 50000},
           "dpi_y": {"type": "integer", "minimum": 100, "maximum": 50000, "description": "Vertical DPI, if it should differ."}}, ["dpi"]),
+    tool(set_dpi_stages, "Set the DPI steps that the mouse's DPI button goes through.",
+         {"stages": {"type": "array", "items": {"type": "integer"}, "description": "1 to 5 DPI values."},
+          "active": {"type": "integer", "minimum": 1, "maximum": 5, "description": "Which one to use now, the first is 1."}}, ["stages"]),
+    tool(set_scroll_wheel, "Set how the scroll wheel of some mice works.",
+         {"scroll_mode": {"type": "string", "enum": ["tactile", "free_spin"]}, "scroll_acceleration": {"type": "boolean"},
+          "scroll_smart_reel": {"type": "boolean", "description": "Spin freely when scrolled fast."}}),
+    tool(set_low_battery_warning, "Set at which battery level a wireless device warns.",
+         {"percent": {"type": "integer", "minimum": 5, "maximum": 100}}, ["percent"]),
     tool(set_poll_rate, "Set how often a mouse reports its position, in Hz.", {"hz": {"type": "integer", "minimum": 125, "maximum": 8000}}, ["hz"]),
     tool(set_sleep_time, "Set after how many idle seconds a wireless device goes to sleep.",
          {"seconds": {"type": "integer", "minimum": 60, "maximum": 900}}, ["seconds"]),
-    tool(set_brightness, "Set the brightness of the lighting.", {"percent": {"type": "integer", "minimum": 0, "maximum": 100}}, ["percent"]),
-    tool(set_effect, "Set the lighting effect. static and reactive take 1 colour, ripple 0 or 1, breath and starlight 0 to 2; "
+    tool(set_brightness, "Set the brightness of the lighting.", {"percent": {"type": "integer", "minimum": 0, "maximum": 100}, "zone": ZONE}, ["percent"]),
+    tool(set_effect, "Set the lighting effect. static, reactive, blinking and pulsate take 1 colour, ripple 0 or 1, starlight 0 to 2, breath 0 to 3; "
          "without a colour, those use random ones.",
          {"effect": {"type": "string", "enum": list(EFFECTS)},
           "colours": {"type": "array", "items": {"type": "string"}, "description": "Such as #00FF00."},
-          "direction": {"type": "string", "enum": ["left", "right"], "description": "For wave."},
-          "speed": {"type": "string", "enum": ["fast", "normal", "slow"], "description": "For reactive and starlight."}}, ["effect"]),
+          "direction": {"type": "string", "enum": ["left", "right"], "description": "For wave and wheel."},
+          "speed": {"type": "string", "enum": ["fast", "normal", "slow"], "description": "For reactive and starlight."},
+          "zone": ZONE}, ["effect"]),
+    tool(set_key_colours, "Give single keys their own colour. Keys that aren't named go dark, unless others or keep is used. "
+         "Lasts until another effect is set or the computer restarts.",
+         {"keys": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Colours by key, such as {\"W\": \"#FF0000\"}."},
+          "cells": {"type": "array", "items": {"type": "object"}, "description": "By place instead: {\"row\": 0, \"column\": 0, \"colour\": \"#FF0000\"}."},
+          "others": {"type": "string", "description": "Colour of all other keys."},
+          "keep": {"type": "boolean", "description": "Keep the colours set earlier with this tool."}}),
     tool(set_game_mode, "Turn a keyboard's game mode on or off. It blocks the Windows key.", {"on": {"type": "boolean"}}, ["on"]),
+    tool(macros, "List the macros. They last until the OpenRazer service stops.", read_only=True),
+    tool(add_macro, "Make a key do something else: press keys, open an address or run a command. "
+         "Pressed keys may not reach every program under Wayland.",
+         {"key": KEY, "press": {"type": "array", "items": {"type": "string"}, "description": "Keys in order, with + for together: [\"LEFTCTRL+C\"]."},
+          "url": {"type": "string"}, "command": {"type": "string", "description": "Runs in a shell each time the key is pressed."},
+          "user_confirmed": {"type": "boolean", "description": "For command: true only if the user saw it and agreed."}},
+         ["key"], destructive=True, open_world=True),
+    tool(delete_macro, "Remove the macro of a key.", {"key": KEY}, ["key"], destructive=True),
+    tool(set_service_options, "Options for all devices.",
+         {"lights_off_with_screensaver": {"type": "boolean"},
+          "sync_effects": {"type": "boolean", "description": "Give all devices the same effect when one changes."}}, device=False),
+    tool(restart_service, "Restart the OpenRazer service, if a device is missing or doesn't react. Macros are lost.", destructive=True, device=False),
+    tool(functions, "List every function OpenRazer has for a device, with D-Bus types. For what no other tool covers.", read_only=True),
+    tool(call_function, "Call any of those functions. Prefer the other tools: this one doesn't check whether a value makes sense.",
+         {"function": {"type": "string"}, "arguments": {"type": "array", "items": {}, "description": "In order."}}, ["function"], destructive=True),
     tool(pair_mouse, f"Pair a mouse to a receiver. The mouse must be on. Takes up to {PAIR_WAIT} seconds.", {"id": ID}, ["id"]),
     tool(unpair_mouse, "Unpair a mouse from a receiver. The mouse STOPS WORKING until it is paired again, so ask the user first.",
          {"id": ID, "user_confirmed": {"type": "boolean", "description": "True only if the user agreed to unpair this mouse."}},
@@ -257,7 +531,7 @@ def check(args, schema):
     for name in schema["required"]:
         if name not in args:
             raise ToolError(f"{name} is missing.")
-    types = {"string": str, "integer": int, "boolean": bool, "array": list}
+    types = {"string": str, "integer": int, "boolean": bool, "array": list, "object": dict}
     for name, value in args.items():
         rule = schema["properties"].get(name)
         if rule is None:
@@ -268,8 +542,9 @@ def check(args, schema):
             raise ToolError(f"{name} must be one of {', '.join(rule['enum'])}.")
         if "minimum" in rule and not rule["minimum"] <= value <= rule["maximum"]:
             raise ToolError(f"{name} must be from {rule['minimum']} to {rule['maximum']}.")
-        if rule["type"] == "array" and not all(isinstance(v, str) for v in value):
-            raise ToolError(f"{name} must hold only strings.")
+        item = rule.get("items", {}).get("type")
+        if item and not all(isinstance(v, types[item]) and not (item == "integer" and isinstance(v, bool)) for v in value):
+            raise ToolError(f"{name} must hold only the type {item}.")
 
 
 def call(params):
