@@ -16,17 +16,19 @@ mouse's receiver isn't supported.
 ## Install on Arch Linux
 
     cd packaging/arch && makepkg -si
+    sudo systemctl enable --now openrazer-receiver.service
 
-For the pairing window in Polychromatic, install the daemon of this branch too:
+For pairing in Polychromatic or through the MCP server, install the daemon of
+this branch too:
 
     cd packaging/arch-daemon && makepkg -si
 
-That window is in [pull request 634](https://github.com/polychromatic/polychromatic/pull/634)
-of Polychromatic.
-    sudo systemctl enable --now openrazer-receiver.service
+Then restart the computer, or reload the drivers. Newer official packages
+replace these, and the mouse or the pairing disappears again. To prevent that,
+add both to `IgnorePkg` in `/etc/pacman.conf`.
 
-Then restart the computer, or reload the drivers. An official driver package
-newer than this one replaces it, and the mouse disappears from OpenRazer again.
+The pairing window is in [SoloSaftis/polychromatic](https://github.com/SoloSaftis/polychromatic),
+the [MCP server](../mcp/README.md) in this repository.
 
 ## Pair and unpair
 

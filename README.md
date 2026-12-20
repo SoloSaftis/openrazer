@@ -1,3 +1,17 @@
+> **This is an unofficial fork of [OpenRazer](https://github.com/openrazer/openrazer), based on 3.12.5.** It adds:
+>
+> - **A mouse on a keyboard's receiver** shows up as its own device. [How it works and how to install it](receiver/README.md),
+>   pull request [3030](https://github.com/openrazer/openrazer/pull/3030)
+> - **Pairing and unpairing** that mouse without Razer's software, with the command `openrazer-pair` or in
+>   [this fork of Polychromatic](https://github.com/SoloSaftis/polychromatic),
+>   pull request [3031](https://github.com/openrazer/openrazer/pull/3031)
+> - **[An MCP server](mcp/README.md)**, so an AI assistant can read and change the devices
+>
+> Tested with one setup: a DeathStalker V2 Pro TKL and a DeathAdder V2 X HyperSpeed, on Arch-based Linux.
+> It builds on pull requests [3005](https://github.com/openrazer/openrazer/pull/3005) and
+> [3027](https://github.com/openrazer/openrazer/pull/3027) by others. Please report problems with OpenRazer itself to
+> the original project, and only after trying the official version.
+
 # [OpenRazer](https://openrazer.github.io/)
 
 A collection of Linux drivers for Razer devices - providing kernel drivers, DBus services and Python bindings to interact with the DBus interface.
