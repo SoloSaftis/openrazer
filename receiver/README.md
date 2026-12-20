@@ -27,6 +27,14 @@ Then restart the computer, or reload the drivers. Newer official packages
 replace these, and the mouse or the pairing disappears again. To prevent that,
 add both to `IgnorePkg` in `/etc/pacman.conf`.
 
+Python still updates when you do that. The daemon is built for one Python version,
+so if it stops starting after a big Python update, such as 3.14 to 3.15, rebuild it:
+
+    cd packaging/arch-daemon && makepkg -Csif
+
+The driver is rebuilt by DKMS on kernel updates. If that fails after a big kernel
+update, the driver itself needs a newer version.
+
 The pairing window is in [SoloSaftis/polychromatic](https://github.com/SoloSaftis/polychromatic),
 the [MCP server](../mcp/README.md) in this repository.
 

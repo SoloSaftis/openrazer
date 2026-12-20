@@ -7,6 +7,9 @@
 >   pull request [3031](https://github.com/openrazer/openrazer/pull/3031)
 > - **[An MCP server](mcp/README.md)**, so an AI assistant can read and change the devices
 >
+> **After updates:** if you hold these packages with `IgnorePkg`, Python still updates. If the daemon stops starting after a
+> big Python update, such as 3.14 to 3.15, [rebuild it](receiver/README.md). This fork's Polychromatic needs the same.
+>
 > Tested with one setup: a DeathStalker V2 Pro TKL and a DeathAdder V2 X HyperSpeed, on Arch-based Linux.
 > It builds on pull requests [3005](https://github.com/openrazer/openrazer/pull/3005) and
 > [3027](https://github.com/openrazer/openrazer/pull/3027) by others. Please report problems with OpenRazer itself to
