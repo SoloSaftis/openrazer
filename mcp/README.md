@@ -1,18 +1,45 @@
 # MCP server for OpenRazer
 
-Lets an AI assistant, such as Claude Code, read and change your Razer devices.
-It runs on your computer, needs only OpenRazer's Python library and opens no
-network connection. What the tools return goes to the assistant; serial numbers
-are left out.
+Lets any AI program that supports MCP read and change your Razer devices, with an
+online or a local model. It runs on your computer, needs only OpenRazer's Python
+library and never connects to the internet. What the tools return goes to the AI
+program; serial numbers are left out.
 
 ## Set up
 
 On Arch Linux, the [daemon package](../packaging/arch-daemon/PKGBUILD) of this
 fork installs it as `openrazer-mcp`. In [this fork of Polychromatic](https://github.com/SoloSaftis/polychromatic),
-choose **AI Assistant (MCP)** in the sidebar and press **Connect**. That page also
-has the settings for programs other than Claude Code.
+choose **AI Assistant (MCP)** in the sidebar and press **Connect** next to your
+program. It can connect Claude Code, Claude Desktop, Codex, LM Studio, Gemini CLI,
+Cursor, VS Code and opencode.
 
-Without Polychromatic:
+Any other program that supports MCP works too. Most take this in their MCP settings:
+
+    {"mcpServers": {"openrazer": {"command": "/usr/bin/openrazer-mcp"}}}
+
+## Local models
+
+The server doesn't care which model is used or where it runs. Models in LM Studio
+work directly. For models in Ollama or llama.cpp, use a program that supports both
+them and MCP. The model must support tools.
+
+## Programs in a sandbox, or that ask for a URL
+
+Flatpak programs can't start the server themselves. For those, it can listen on an
+address of your computer:
+
+    systemctl --user enable --now openrazer-mcp.service
+    openrazer-mcp --show-address
+
+The second command shows the address and its password, which goes in the header
+`Authorization: Bearer <password>`. Other computers can't reach the address, and web
+pages are refused. A program in a container with its own network can't reach it either.
+The password is kept in `~/.config/openrazer/mcp-token`, which only you can read.
+Delete the file and restart the service to get a new one.
+
+## Without Polychromatic
+
+With Claude Code:
 
     claude mcp add -s user openrazer -- /usr/bin/openrazer-mcp
 

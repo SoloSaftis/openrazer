@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
+import http.client
 import json
 import os
 import subprocess
 import sys
+import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -255,6 +258,70 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual([n for n, t in tools.items() if t["annotations"]["destructiveHint"]],
                          ["add_macro", "delete_macro", "restart_service", "call_function", "unpair_mouse"])
         self.assertEqual([n for n, t in tools.items() if t["annotations"]["readOnlyHint"]], ["devices", "macros", "functions"])
+
+
+class HttpTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.env = dict(os.environ, XDG_CONFIG_HOME=folder.name)
+        self.token = json.loads(subprocess.run([sys.executable, m.__file__, "--show-address"], env=self.env, capture_output=True, text=True, check=True).stdout)["token"]
+        self.token_file = os.path.join(folder.name, "openrazer", "mcp-token")
+        self.server = subprocess.Popen([sys.executable, m.__file__, "--http", "--port", "0"], env=self.env, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.server.stderr.close)
+        self.addCleanup(self.server.wait)
+        self.addCleanup(self.server.kill)
+        self.port = int(self.server.stderr.readline().split(":")[2].split("/")[0])
+
+    def ask(self, body='{"jsonrpc":"2.0","id":1,"method":"ping"}', method="POST", path="/mcp", connection=None, **headers):
+        c = connection or http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {"Authorization": f"Bearer {self.token}", **{k.replace("_", "-"): v for k, v in headers.items()}}
+        c.request(method, path, body, {k: v for k, v in headers.items() if v is not None})
+        r = c.getresponse()
+        text = r.read()
+        if connection is None:
+            c.close()
+        return r.status, json.loads(text) if r.headers.get("Content-Type") == "application/json" else None
+
+    def test_talks(self):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(c.close)
+        self.assertEqual(self.ask(connection=c), (200, {"jsonrpc": "2.0", "id": 1, "result": {}}))
+        self.assertEqual(self.ask('{"jsonrpc":"2.0","method":"notifications/initialized"}', connection=c), (202, None))
+        status, r = self.ask('{"jsonrpc":"2.0","id":2,"method":"tools/list"}', connection=c, Origin=f"http://localhost:{self.port}")
+        self.assertEqual((status, len(r["result"]["tools"])), (200, 20))
+
+    def test_keeps_others_out(self):
+        for status, change in ((401, {"Authorization": None}), (401, {"Authorization": "Bearer wrong"}), (401, {"Authorization": "Bearer \u00e6"}), (401, {"Authorization": ""}),
+                               (403, {"Origin": "https://example.org"}), (403, {"Origin": "null"}), (403, {"Host": "example.org"}),
+                               (404, {"path": "/"}), (405, {"method": "GET"}), (405, {"method": "DELETE"}), (501, {"method": "PUT"}),
+                               (400, {"body": "nonsense"}), (400, {"body": "[" * 100000}), (413, {"Content_Length": "99999999"}), (411, {"Content_Length": "x"})):
+            with self.subTest(change):
+                self.assertEqual(self.ask(**change)[0], status)
+        self.assertEqual(self.ask()[0], 200)
+        self.assertEqual(os.stat(self.token_file).st_mode & 0o777, 0o600)
+
+    def test_only_this_computer(self):
+        with open(f"/proc/{self.server.pid}/net/tcp", encoding="ascii") as f:
+            listening = [line.split()[1] for line in f if line.split()[3] == "0A"]
+        self.assertEqual([a for a in listening if a.endswith(f":{self.port:04X}")], [f"0100007F:{self.port:04X}"])
+
+    def test_waiting_client_blocks_nobody(self):
+        idle = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        idle.connect()
+        self.addCleanup(idle.close)
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(self.ask()[0])) for _ in range(20)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(results, [200] * 20)
+
+    def test_port_in_use(self):
+        done = subprocess.run([sys.executable, m.__file__, "--http", "--port", str(self.port)], env=self.env, capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("can't be used", done.stderr)
 
 
 if __name__ == "__main__":

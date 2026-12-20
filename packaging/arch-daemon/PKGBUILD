@@ -3,7 +3,7 @@
 # Build from a checkout: cd packaging/arch-daemon && makepkg -si
 pkgname=openrazer-daemon
 pkgver=3.12.5
-pkgrel=1.2
+pkgrel=1.3
 pkgdesc='OpenRazer userspace daemon, with pairing for the DeathStalker V2 Pro TKL receiver'
 arch=(any)
 url=https://openrazer.github.io
@@ -19,4 +19,5 @@ package() {
   grep -rl plugdev . | xargs sed -i 's/plugdev/openrazer/g'
   make DESTDIR="$pkgdir" install
   install -Dm755 "$startdir/../../mcp/openrazer_mcp.py" "$pkgdir"/usr/bin/openrazer-mcp
+  install -Dm644 "$startdir/../../mcp/openrazer-mcp.service" "$pkgdir"/usr/lib/systemd/user/openrazer-mcp.service
 }

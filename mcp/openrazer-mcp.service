@@ -1,0 +1,14 @@
+[Unit]
+Description=OpenRazer's MCP server on a local address
+Documentation=https://github.com/SoloSaftis/openrazer/blob/multi-device-receiver/mcp/README.md
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/openrazer-mcp --http
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

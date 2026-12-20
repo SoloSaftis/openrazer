@@ -2,19 +2,28 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """MCP server for OpenRazer: lets an AI assistant read and change Razer devices.
 
-Speaks JSON-RPC over stdin and stdout, one message per line. It needs only
-OpenRazer's Python library and talks to the running openrazer-daemon.
+Speaks JSON-RPC over stdin and stdout, one message per line, or with --http
+over a password-protected address that only this computer can reach. It needs
+only OpenRazer's Python library and talks to the running openrazer-daemon.
 """
 
+import argparse
 import contextlib
+import hmac
+import http.server
 import json
+import os
 import re
+import secrets
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
+PORT = 47296
+MAX_BODY = 1 << 20
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 KNOWN_MICE = {"0x009C": "Razer DeathAdder V2 X HyperSpeed"}
 PAIR_WAIT = 20  # seconds
@@ -597,7 +606,115 @@ def answer(message):
     return dict(reply, error={"code": -32601, "message": "Method not found"})
 
 
+def get_token():
+    """The password of the address, made on first use and readable only by the user."""
+    folder = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "openrazer")
+    path = os.path.join(folder, "mcp-token")
+    os.makedirs(folder, exist_ok=True)
+    with contextlib.suppress(FileExistsError):
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(secrets.token_urlsafe(32))
+    with open(path, encoding="ascii") as f:
+        token = f.read().strip()
+    if len(token) < 32:
+        sys.exit(f"{path} is damaged. Delete it and try again.")
+    return token
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    """MCP's streamable HTTP transport, with one plain answer for each message."""
+    protocol_version = "HTTP/1.1"
+    server_version, sys_version = "openrazer-mcp", ""
+    timeout = 120
+    one_at_a_time = threading.Lock()
+
+    def reply(self, status, data=None, **headers):
+        body = b"" if data is None else json.dumps(data, ensure_ascii=False).encode()
+        self.send_response(status)
+        if body:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        for name, value in headers.items():
+            self.send_header(name, value)
+        if status >= 400:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        self.end_headers()
+        self.wfile.write(body)
+
+    def allowed(self):
+        """Answers and returns False if this isn't a program with the password."""
+        here = {f"{host}:{self.server.server_port}" for host in ("127.0.0.1", "localhost")}
+        origin = self.headers.get("Origin")
+        # A web page could reach this address through the user's browser
+        if self.headers.get("Host") not in here or (origin is not None and origin.removeprefix("http://") not in here):
+            self.reply(403)
+        elif not hmac.compare_digest(self.headers.get("Authorization", "").encode(), b"Bearer " + self.server.token.encode()):
+            self.reply(401, **{"WWW-Authenticate": "Bearer"})
+        elif self.path != "/mcp":
+            self.reply(404)
+        else:
+            return True
+        return False
+
+    def do_GET(self):
+        if self.allowed():
+            self.reply(405, Allow="POST")
+
+    do_DELETE = do_GET
+
+    def do_POST(self):
+        if not self.allowed():
+            return
+        length = self.headers.get("Content-Length", "")
+        if not re.fullmatch(r"[0-9]{1,9}", length):
+            self.reply(411)
+            return
+        if int(length) > MAX_BODY:
+            self.reply(413)
+            return
+        try:
+            message = json.loads(self.rfile.read(int(length)))
+        except (ValueError, RecursionError):
+            self.reply(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+            return
+        with self.one_at_a_time:
+            reply = answer(message)
+        if reply is None:
+            self.reply(202)
+        else:
+            self.reply(200, reply)
+
+    def log_message(self, *_args):
+        pass
+
+
+def serve_http(port):
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as e:
+        sys.exit(f"Port {port} can't be used: {e.strerror}")
+    server.daemon_threads = True
+    server.token = get_token()
+    print(f"Listening on http://127.0.0.1:{server.server_port}/mcp", file=sys.stderr, flush=True)
+    server.serve_forever()
+
+
 def main():
+    parser = argparse.ArgumentParser(description="MCP server for OpenRazer. Without options it talks over stdin and stdout.")
+    parser.add_argument("--http", action="store_true", help="listen on an address of this computer instead")
+    parser.add_argument("--port", type=int, default=PORT, help=f"port for --http, {PORT} if not given")
+    parser.add_argument("--show-address", action="store_true", help="print the address and its password, then stop")
+    args = parser.parse_args()
+    if args.show_address:
+        print(json.dumps({"url": f"http://127.0.0.1:{args.port}/mcp", "token": get_token()}))
+    elif args.http:
+        serve_http(args.port)
+    else:
+        serve_stdio()
+
+
+def serve_stdio():
     out = sys.stdout
     for line in sys.stdin:
         if not line.strip():
