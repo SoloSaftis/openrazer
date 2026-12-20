@@ -3,7 +3,7 @@
 # Build from a checkout: cd packaging/arch && makepkg -si
 pkgname=openrazer-driver-dkms
 pkgver=3.12.5
-pkgrel=1.3
+pkgrel=1.4
 pkgdesc='OpenRazer kernel modules sources, with support for a mouse on a keyboard receiver'
 arch=(any)
 url=https://openrazer.github.io
@@ -16,5 +16,6 @@ package() {
   sed -i 's/plugdev/openrazer/g' "$pkgdir"/usr/lib/udev/rules.d/99-razer.rules "$pkgdir"/usr/lib/udev/razer_mount
   echo 'g openrazer -' | install -Dm644 /dev/stdin "$pkgdir"/usr/lib/sysusers.d/openrazer.conf
   install -Dm755 receiver/openrazer_receiver.py "$pkgdir"/usr/lib/openrazer/openrazer_receiver.py
+  install -Dm755 receiver/openrazer_pair.py "$pkgdir"/usr/bin/openrazer-pair
   install -Dm644 receiver/openrazer-receiver.service "$pkgdir"/usr/lib/systemd/system/openrazer-receiver.service
 }

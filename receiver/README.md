@@ -21,6 +21,17 @@ mouse's receiver isn't supported.
 Then restart the computer, or reload the drivers. An official driver package
 newer than this one replaces it, and the mouse disappears from OpenRazer again.
 
+## Pair and unpair
+
+    openrazer-pair                 # list what is paired
+    openrazer-pair pair 009C       # pair a mouse; switch it on first
+    openrazer-pair unpair 009C
+
+The id is the second half of the mouse's USB id. The commands come from captures
+of Razer's software with another receiver and have only been tested with a
+simulated receiver so far. Keep the mouse's own receiver at hand. The keyboard
+itself can't be unpaired this way.
+
 ## Good to know
 
 - On first sight of a mouse, openrazer-daemon sets its own defaults: 1800 DPI
