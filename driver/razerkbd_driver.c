@@ -438,7 +438,8 @@ static int razer_send_payload(struct razer_kbd_device *device, struct razer_repo
     do {
         err = razer_get_report(device->usb_dev, request, response);
     } while (!err && --tries &&
-             (response->transaction_id.id != request->transaction_id.id ||
+             (response->status == RAZER_CMD_BUSY || // comes without data
+              response->transaction_id.id != request->transaction_id.id ||
               response->command_class != request->command_class ||
               response->command_id.id != request->command_id.id));
     mutex_unlock(&device->lock);
