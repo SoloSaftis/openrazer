@@ -16,6 +16,13 @@ mouse's receiver isn't supported.
 ## Install on Arch Linux
 
     cd packaging/arch && makepkg -si
+
+For the pairing window in Polychromatic, install the daemon of this branch too:
+
+    cd packaging/arch-daemon && makepkg -si
+
+That window is in [pull request 634](https://github.com/polychromatic/polychromatic/pull/634)
+of Polychromatic.
     sudo systemctl enable --now openrazer-receiver.service
 
 Then restart the computer, or reload the drivers. An official driver package
